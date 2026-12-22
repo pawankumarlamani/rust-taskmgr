@@ -2,11 +2,11 @@ use ratatui::{
     layout::{Alignment, Constraint, Direction, Layout, Rect},
     style::{Color, Modifier, Style},
     text::{Line, Span},
-    widgets::{Block, Borders, Gauge, Paragraph},
+    widgets::{Block, Borders, Gauge, Paragraph, Row, Table},
     Frame,
 };
 
-use crate::app::App;
+use crate::app::{App, SortColumn};
 use crate::metrics::Metrics;
 
 const DARK_BG: Color = Color::Rgb(0x1e, 0x1e, 0x2e);
@@ -18,30 +18,25 @@ const ACCENT_GREEN: Color = Color::Rgb(0x50, 0xfa, 0x7b);
 const ACCENT_ORANGE: Color = Color::Rgb(0xff, 0xb8, 0x6c);
 const ACCENT_RED: Color = Color::Rgb(0xff, 0x55, 0x55);
 const ACCENT_PURPLE: Color = Color::Rgb(0xbd, 0x93, 0xf9);
+const SELECTED_BG: Color = Color::Rgb(0x44, 0x47, 0x5a);
+const SEARCH_BG: Color = Color::Rgb(0x3a, 0x3c, 0x4e);
 
 pub fn draw(frame: &mut Frame, app: &App) {
     let area = frame.area();
     frame.render_widget(background_block(), area);
 
-    let chunks = Layout::default()
+    // Main vertical split: compact system metrics on top, process table gets remaining space
+    let main_chunks = Layout::default()
         .direction(Direction::Vertical)
         .constraints([
-            Constraint::Length(3),    // Header
-            Constraint::Length(5),    // Total CPU
-            Constraint::Min(8),       // Per-core CPU
-            Constraint::Length(5),    // RAM
-            Constraint::Length(5),    // Swap
-            Constraint::Length(2),    // Footer
+            Constraint::Length(6),    // System metrics (compact: header + 1 row for gauges + 2 rows for per-core grid)
+            Constraint::Min(6),       // Process table
         ])
         .margin(1)
         .split(area);
 
-    draw_header(frame, chunks[0]);
-    draw_total_cpu(frame, chunks[1], &app.metrics);
-    draw_per_core_cpu(frame, chunks[2], &app.metrics);
-    draw_memory(frame, chunks[3], &app.metrics, "RAM", ACCENT_CYAN);
-    draw_memory(frame, chunks[4], &app.metrics, "Swap", ACCENT_PURPLE);
-    draw_footer(frame, chunks[5]);
+    draw_system_metrics(frame, app, main_chunks[0]);
+    draw_process_table(frame, app, main_chunks[1]);
 }
 
 fn background_block() -> Block<'static> {
@@ -58,6 +53,21 @@ fn panel_block(title: &'static str) -> Block<'static> {
         .style(Style::default().bg(PANEL_BG))
 }
 
+fn draw_system_metrics(frame: &mut Frame, app: &App, area: Rect) {
+    let chunks = Layout::default()
+        .direction(Direction::Vertical)
+        .constraints([
+            Constraint::Length(1),    // Header
+            Constraint::Length(3),    // Horizontal bar: Total CPU | RAM | Swap
+            Constraint::Length(2),    // Per-core CPU grid (2 rows max, 4 cores per row)
+        ])
+        .split(area);
+
+    draw_header(frame, chunks[0]);
+    draw_horizontal_gauges(frame, chunks[1], &app.metrics);
+    draw_per_core_cpu_grid(frame, chunks[2], &app.metrics);
+}
+
 fn draw_header(frame: &mut Frame, area: Rect) {
     let title = Paragraph::new("rust-taskmgr")
         .style(Style::default().fg(ACCENT_GREEN).add_modifier(Modifier::BOLD).bg(DARK_BG))
@@ -66,7 +76,23 @@ fn draw_header(frame: &mut Frame, area: Rect) {
     frame.render_widget(title, area);
 }
 
-fn draw_total_cpu(frame: &mut Frame, area: Rect, metrics: &Metrics) {
+fn draw_horizontal_gauges(frame: &mut Frame, area: Rect, metrics: &Metrics) {
+    // Split into 3 equal columns for Total CPU, RAM, Swap
+    let gauge_chunks = Layout::default()
+        .direction(Direction::Horizontal)
+        .constraints([
+            Constraint::Percentage(34), // Total CPU
+            Constraint::Percentage(33), // RAM
+            Constraint::Percentage(33), // Swap
+        ])
+        .split(area);
+
+    draw_total_cpu_gauge(frame, gauge_chunks[0], metrics);
+    draw_ram_gauge(frame, gauge_chunks[1], metrics);
+    draw_swap_gauge(frame, gauge_chunks[2], metrics);
+}
+
+fn draw_total_cpu_gauge(frame: &mut Frame, area: Rect, metrics: &Metrics) {
     let block = panel_block("Total CPU");
     let inner = block.inner(area);
     frame.render_widget(block, area);
@@ -80,7 +106,47 @@ fn draw_total_cpu(frame: &mut Frame, area: Rect, metrics: &Metrics) {
     frame.render_widget(gauge, inner);
 }
 
-fn draw_per_core_cpu(frame: &mut Frame, area: Rect, metrics: &Metrics) {
+fn draw_ram_gauge(frame: &mut Frame, area: Rect, metrics: &Metrics) {
+    let block = panel_block("RAM");
+    let inner = block.inner(area);
+    frame.render_widget(block, area);
+
+    let used = metrics.used_memory as f64;
+    let total = metrics.total_memory as f64;
+    let percent = metrics.memory_usage_percent();
+
+    let used_mib = used / (1024.0 * 1024.0);
+    let total_mib = total / (1024.0 * 1024.0);
+
+    let gauge = Gauge::default()
+        .gauge_style(Style::default().fg(ACCENT_CYAN).bg(PANEL_BG))
+        .label(format!("{:.1} / {:.1} MiB ({:.1}%)", used_mib, total_mib, percent))
+        .ratio((percent.clamp(0.0, 100.0) / 100.0) as f64)
+        .block(Block::default().borders(Borders::NONE).style(Style::default().bg(PANEL_BG)));
+    frame.render_widget(gauge, inner);
+}
+
+fn draw_swap_gauge(frame: &mut Frame, area: Rect, metrics: &Metrics) {
+    let block = panel_block("Swap");
+    let inner = block.inner(area);
+    frame.render_widget(block, area);
+
+    let used = metrics.used_swap as f64;
+    let total = metrics.total_swap as f64;
+    let percent = metrics.swap_usage_percent();
+
+    let used_mib = used / (1024.0 * 1024.0);
+    let total_mib = total / (1024.0 * 1024.0);
+
+    let gauge = Gauge::default()
+        .gauge_style(Style::default().fg(ACCENT_PURPLE).bg(PANEL_BG))
+        .label(format!("{:.1} / {:.1} MiB ({:.1}%)", used_mib, total_mib, percent))
+        .ratio((percent.clamp(0.0, 100.0) / 100.0) as f64)
+        .block(Block::default().borders(Borders::NONE).style(Style::default().bg(PANEL_BG)));
+    frame.render_widget(gauge, inner);
+}
+
+fn draw_per_core_cpu_grid(frame: &mut Frame, area: Rect, metrics: &Metrics) {
     let block = panel_block("Per-Core CPU");
     let inner = block.inner(area);
     frame.render_widget(block, area);
@@ -93,54 +159,193 @@ fn draw_per_core_cpu(frame: &mut Frame, area: Rect, metrics: &Metrics) {
         return;
     }
 
+    // 4 cores per row, max 2 rows = 8 cores displayed
+    let cores_per_row = 4;
+    let max_rows = 2;
     let core_count = metrics.per_core_usage.len();
-    let display_count = core_count.min(inner.height.saturating_sub(1) as usize);
+    let display_count = core_count.min(cores_per_row * max_rows);
 
-    let core_chunks = Layout::default()
+    let row_chunks = Layout::default()
         .direction(Direction::Vertical)
-        .constraints(vec![Constraint::Length(1); display_count])
+        .constraints(vec![Constraint::Length(1); max_rows])
         .split(inner);
 
-    for (i, &usage) in metrics.per_core_usage.iter().take(display_count).enumerate() {
-        let clamped = usage.clamp(0.0, 100.0);
-        let color = if clamped > 80.0 { ACCENT_RED } else if clamped > 50.0 { ACCENT_ORANGE } else { ACCENT_GREEN };
+    for row_idx in 0..max_rows {
+        let start = row_idx * cores_per_row;
+        if start >= display_count {
+            break;
+        }
+        let end = (start + cores_per_row).min(display_count);
+        let row_cores = &metrics.per_core_usage[start..end];
 
-        let gauge = Gauge::default()
-            .gauge_style(Style::default().fg(color).bg(PANEL_BG))
-            .label(Span::styled(
-                format!("C{:<2} {:>5.1}%", i, clamped),
-                Style::default().fg(FG).bg(PANEL_BG),
-            ))
-            .ratio((clamped / 100.0) as f64)
-            .block(Block::default().borders(Borders::NONE).style(Style::default().bg(PANEL_BG)));
-        frame.render_widget(gauge, core_chunks[i]);
+        let col_chunks = Layout::default()
+            .direction(Direction::Horizontal)
+            .constraints(vec![Constraint::Percentage(100 / cores_per_row as u16); row_cores.len()])
+            .split(row_chunks[row_idx]);
+
+        for (col_idx, &usage) in row_cores.iter().enumerate() {
+            let core_idx = start + col_idx;
+            let clamped = usage.clamp(0.0, 100.0);
+            let color = if clamped > 80.0 { ACCENT_RED } else if clamped > 50.0 { ACCENT_ORANGE } else { ACCENT_GREEN };
+
+            // Compact inline bar: "C0 [██░░] 12.5%"
+            let bar_width = 8;
+            let filled = ((clamped / 100.0) * bar_width as f32).round() as usize;
+            let bar = "█".repeat(filled) + &"░".repeat(bar_width - filled);
+            let label = format!("C{:<2} [{}] {:>5.1}%", core_idx, bar, clamped);
+
+            let paragraph = Paragraph::new(label)
+                .style(Style::default().fg(color).bg(PANEL_BG))
+                .block(Block::default().borders(Borders::NONE).style(Style::default().bg(PANEL_BG)))
+                .alignment(Alignment::Left);
+            frame.render_widget(paragraph, col_chunks[col_idx]);
+        }
     }
 }
 
-fn draw_memory(frame: &mut Frame, area: Rect, metrics: &Metrics, label: &'static str, accent: Color) {
-    let block = panel_block(label);
+fn draw_process_table(frame: &mut Frame, app: &App, area: Rect) {
+    let chunks = Layout::default()
+        .direction(Direction::Vertical)
+        .constraints([
+            Constraint::Length(if app.search_mode || !app.search_query.is_empty() { 3 } else { 0 }),
+            Constraint::Min(5),
+            Constraint::Length(2), // Footer
+        ])
+        .split(area);
+
+    // Search bar
+    if app.search_mode || !app.search_query.is_empty() {
+        draw_search_bar(frame, app, chunks[0]);
+    }
+
+    // Process table
+    draw_table(frame, app, chunks[1]);
+
+    // Footer
+    draw_footer(frame, app, chunks[2]);
+}
+
+fn draw_search_bar(frame: &mut Frame, app: &App, area: Rect) {
+    let block = Block::default()
+        .title(Line::from(" Search (Esc to clear, Enter to keep filter) ").style(Style::default().fg(ACCENT_CYAN).add_modifier(Modifier::BOLD)))
+        .borders(Borders::ALL)
+        .border_style(Style::default().fg(if app.search_mode { ACCENT_GREEN } else { MUTED }))
+        .style(Style::default().bg(SEARCH_BG));
+
     let inner = block.inner(area);
     frame.render_widget(block, area);
 
-    let (used, total, percent) = match label {
-        "RAM" => (metrics.used_memory, metrics.total_memory, metrics.memory_usage_percent()),
-        "Swap" => (metrics.used_swap, metrics.total_swap, metrics.swap_usage_percent()),
-        _ => (0, 0, 0.0),
-    };
+    let prefix = if app.search_mode { "/ " } else { "Filter: " };
+    let search_text = format!("{}{}", prefix, app.search_query);
+    let cursor_pos = if app.search_mode { prefix.len() + app.search_query.len() } else { 0 };
 
-    let used_gib = used as f64 / 1024.0 / 1024.0 / 1024.0;
-    let total_gib = total as f64 / 1024.0 / 1024.0 / 1024.0;
+    let paragraph = Paragraph::new(search_text)
+        .style(Style::default().fg(FG).bg(SEARCH_BG))
+        .block(Block::default().borders(Borders::NONE).style(Style::default().bg(SEARCH_BG)));
 
-    let gauge = Gauge::default()
-        .gauge_style(Style::default().fg(accent).bg(PANEL_BG))
-        .label(format!("{:.2} / {:.2} GiB ({:.1}%)", used_gib, total_gib, percent))
-        .ratio((percent.clamp(0.0, 100.0) / 100.0) as f64)
-        .block(Block::default().borders(Borders::NONE).style(Style::default().bg(PANEL_BG)));
-    frame.render_widget(gauge, inner);
+    frame.render_widget(paragraph, inner);
+
+    if app.search_mode {
+        frame.set_cursor_position((
+            inner.x + cursor_pos as u16,
+            inner.y,
+        ));
+    }
 }
 
-fn draw_footer(frame: &mut Frame, area: Rect) {
-    let footer = Paragraph::new("Press 'q' or 'Esc' to quit")
+fn draw_table(frame: &mut Frame, app: &App, area: Rect) {
+    let block = panel_block("Processes");
+    let inner = block.inner(area);
+    frame.render_widget(block, area);
+
+    if app.filtered_processes.is_empty() {
+        let msg = Paragraph::new("No processes found")
+            .style(Style::default().fg(MUTED).bg(PANEL_BG))
+            .alignment(Alignment::Center);
+        frame.render_widget(msg, inner);
+        return;
+    }
+
+    // Header row with sort indicators
+    let header_cells = ["PID", "Name", "CPU%", "Memory (MiB)"]
+        .iter()
+        .enumerate()
+        .map(|(i, &title)| {
+            let sort_column = match i {
+                0 => SortColumn::Pid,
+                1 => SortColumn::Name,
+                2 => SortColumn::Cpu,
+                3 => SortColumn::Memory,
+                _ => return Span::styled(title, Style::default().fg(ACCENT_CYAN).add_modifier(Modifier::BOLD)),
+            };
+            let is_active = app.sort_column == sort_column;
+            let indicator = if is_active {
+                if app.sort_ascending { " ▲" } else { " ▼" }
+            } else {
+                ""
+            };
+            Span::styled(
+                format!("{}{}", title, indicator),
+                Style::default()
+                    .fg(if is_active { ACCENT_GREEN } else { ACCENT_CYAN })
+                    .add_modifier(Modifier::BOLD),
+            )
+        })
+        .collect::<Vec<_>>();
+
+    let header = Row::new(header_cells)
+        .style(Style::default().fg(ACCENT_CYAN).add_modifier(Modifier::BOLD))
+        .height(1);
+
+    // Data rows
+    let rows: Vec<Row> = app
+        .filtered_processes
+        .iter()
+        .enumerate()
+        .map(|(i, p)| {
+            let style = if app.process_table_state.selected() == Some(i) {
+                Style::default().fg(FG).bg(SELECTED_BG).add_modifier(Modifier::BOLD)
+            } else if i % 2 == 0 {
+                Style::default().fg(FG).bg(PANEL_BG)
+            } else {
+                Style::default().fg(FG).bg(Color::Rgb(0x2d, 0x2f, 0x3e))
+            };
+
+            Row::new(vec![
+                Span::styled(p.pid.to_string(), style),
+                Span::styled(p.name.clone(), style),
+                Span::styled(format!("{:.1}", p.cpu_usage), style),
+                Span::styled(format!("{:.1}", p.memory_mib), style),
+            ])
+            .style(style)
+            .height(1)
+        })
+        .collect();
+
+    let widths = [
+        Constraint::Length(8),   // PID
+        Constraint::Min(20),     // Name
+        Constraint::Length(8),   // CPU%
+        Constraint::Length(12),  // Memory (MiB)
+    ];
+
+    let table = Table::new(rows, widths)
+        .header(header)
+        .block(Block::default().borders(Borders::NONE).style(Style::default().bg(PANEL_BG)))
+        .row_highlight_style(Style::default().bg(SELECTED_BG).add_modifier(Modifier::BOLD))
+        .column_spacing(1);
+
+    frame.render_stateful_widget(table, inner, &mut app.process_table_state.clone());
+}
+
+fn draw_footer(frame: &mut Frame, app: &App, area: Rect) {
+    let keybindings = if app.search_mode {
+        "Type to filter | Enter: keep filter | Esc: clear filter | q: type 'q'"
+    } else {
+        "↑/k ↓/j: Navigate | PgUp/PgDown: Page | Home/End: Jump | c/m/p/n: Sort | /: Search | q/Esc: Quit"
+    };
+
+    let footer = Paragraph::new(keybindings)
         .style(Style::default().fg(MUTED).bg(DARK_BG))
         .alignment(Alignment::Center)
         .block(Block::default().borders(Borders::NONE).style(Style::default().bg(DARK_BG)));
