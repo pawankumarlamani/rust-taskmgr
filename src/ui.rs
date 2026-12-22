@@ -2,7 +2,7 @@ use ratatui::{
     layout::{Alignment, Constraint, Direction, Layout, Rect},
     style::{Color, Modifier, Style},
     text::{Line, Span},
-    widgets::{Block, Borders, Gauge, Paragraph, Row, Table},
+    widgets::{Block, Borders, Clear, Gauge, Paragraph, Row, Table},
     Frame,
 };
 
@@ -37,6 +37,11 @@ pub fn draw(frame: &mut Frame, app: &App) {
 
     draw_system_metrics(frame, app, main_chunks[0]);
     draw_process_table(frame, app, main_chunks[1]);
+
+    // Render kill confirmation modal on top
+    if app.pending_kill.is_some() {
+        draw_kill_confirmation_modal(frame, app, area);
+    }
 }
 
 fn background_block() -> Block<'static> {
@@ -339,15 +344,77 @@ fn draw_table(frame: &mut Frame, app: &App, area: Rect) {
 }
 
 fn draw_footer(frame: &mut Frame, app: &App, area: Rect) {
-    let keybindings = if app.search_mode {
-        "Type to filter | Enter: keep filter | Esc: clear filter | q: type 'q'"
+    // Show notification if active, otherwise keybinding hints
+    let (text, color) = if let Some((notification, _)) = &app.notification {
+        (notification.to_string(), notification.color())
+    } else if app.search_mode {
+        ("Type to filter | Enter: keep filter | Esc: clear filter | q: type 'q'".to_string(), MUTED)
     } else {
-        "↑/k ↓/j: Navigate | PgUp/PgDown: Page | Home/End: Jump | c/m/p/n: Sort | /: Search | q/Esc: Quit"
+        ("↑/k ↓/j: Navigate | PgUp/PgDown: Page | Home/End: Jump | c/m/p/n: Sort | /: Search | k: Kill | q/Esc: Quit".to_string(), MUTED)
     };
 
-    let footer = Paragraph::new(keybindings)
-        .style(Style::default().fg(MUTED).bg(DARK_BG))
+    let footer = Paragraph::new(text)
+        .style(Style::default().fg(color).bg(DARK_BG))
         .alignment(Alignment::Center)
         .block(Block::default().borders(Borders::NONE).style(Style::default().bg(DARK_BG)));
     frame.render_widget(footer, area);
+}
+
+fn draw_kill_confirmation_modal(frame: &mut Frame, app: &App, area: Rect) {
+    if let Some(pending) = &app.pending_kill {
+        // Clear the area first so underlying text doesn't bleed through
+        frame.render_widget(Clear, area);
+
+        // Create a centered popup area (60% width, 7 lines height)
+        let popup_width = (area.width as f32 * 0.6) as u16;
+        let popup_height = 7;
+        let popup_area = Rect {
+            x: area.x + (area.width.saturating_sub(popup_width)) / 2,
+            y: area.y + (area.height.saturating_sub(popup_height)) / 2,
+            width: popup_width.min(area.width),
+            height: popup_height.min(area.height),
+        };
+
+        let block = Block::default()
+            .title(Line::from(" Confirm Kill ").style(Style::default().fg(ACCENT_RED).add_modifier(Modifier::BOLD)))
+            .borders(Borders::ALL)
+            .border_style(Style::default().fg(ACCENT_RED))
+            .style(Style::default().bg(PANEL_BG));
+
+        let inner = block.inner(popup_area);
+        frame.render_widget(block, popup_area);
+
+        // Content inside the modal
+        let content_chunks = Layout::default()
+            .direction(Direction::Vertical)
+            .constraints([
+                Constraint::Length(1), // Empty line
+                Constraint::Length(1), // Process name and PID
+                Constraint::Length(1), // Empty line
+                Constraint::Length(1), // Action hint
+                Constraint::Length(1), // Keybindings
+            ])
+            .split(inner);
+
+        // Process info line
+        let proc_text = format!("  Kill {} (PID {})?", pending.name, pending.pid);
+        let proc_paragraph = Paragraph::new(proc_text)
+            .style(Style::default().fg(FG).bg(PANEL_BG))
+            .alignment(Alignment::Center);
+        frame.render_widget(proc_paragraph, content_chunks[1]);
+
+        // Action hint
+        let hint_text = "  This action cannot be undone.";
+        let hint_paragraph = Paragraph::new(hint_text)
+            .style(Style::default().fg(MUTED).bg(PANEL_BG))
+            .alignment(Alignment::Center);
+        frame.render_widget(hint_paragraph, content_chunks[3]);
+
+        // Keybindings
+        let keys_text = "  [y] Confirm    [n] Cancel    [Enter] Confirm    [Esc] Cancel";
+        let keys_paragraph = Paragraph::new(keys_text)
+            .style(Style::default().fg(ACCENT_CYAN).bg(PANEL_BG).add_modifier(Modifier::BOLD))
+            .alignment(Alignment::Center);
+        frame.render_widget(keys_paragraph, content_chunks[4]);
+    }
 }

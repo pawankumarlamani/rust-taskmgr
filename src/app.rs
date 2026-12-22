@@ -1,5 +1,7 @@
 use crossterm::event::{KeyEvent, KeyCode, KeyModifiers};
 use ratatui::widgets::TableState;
+use std::fmt;
+use std::time::Instant;
 use sysinfo::System;
 
 use crate::metrics::{Metrics, ProcessInfo, collect_metrics, new_system};
@@ -13,6 +15,40 @@ pub enum SortColumn {
     Memory,
 }
 
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct PendingKill {
+    pub pid: u32,
+    pub name: String,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum Notification {
+    Success(String),
+    Error(String),
+    #[allow(dead_code)]
+    Warning(String),
+}
+
+impl Notification {
+    pub fn color(&self) -> ratatui::style::Color {
+        match self {
+            Notification::Success(_) => ratatui::style::Color::Rgb(0x50, 0xfa, 0x7b), // ACCENT_GREEN
+            Notification::Error(_) => ratatui::style::Color::Rgb(0xff, 0x55, 0x55),   // ACCENT_RED
+            Notification::Warning(_) => ratatui::style::Color::Rgb(0xff, 0xb8, 0x6c), // ACCENT_ORANGE
+        }
+    }
+}
+
+impl fmt::Display for Notification {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Notification::Success(msg) => write!(f, "✓ {}", msg),
+            Notification::Error(msg) => write!(f, "✗ {}", msg),
+            Notification::Warning(msg) => write!(f, "⚠ {}", msg),
+        }
+    }
+}
+
 pub struct App {
     pub metrics: Metrics,
     pub should_quit: bool,
@@ -24,6 +60,8 @@ pub struct App {
     pub filtered_processes: Vec<ProcessInfo>,
     system: System,
     last_selected_pid: Option<u32>,
+    pub pending_kill: Option<PendingKill>,
+    pub notification: Option<(Notification, Instant)>,
 }
 
 impl App {
@@ -50,6 +88,8 @@ impl App {
             filtered_processes,
             system,
             last_selected_pid,
+            pending_kill: None,
+            notification: None,
         }
     }
 
@@ -85,6 +125,52 @@ impl App {
             self.process_table_state.select(None);
             self.last_selected_pid = None;
         }
+    }
+
+    /// Show a timed notification that auto-clears after 4 seconds
+    fn show_notification(&mut self, notification: Notification) {
+        self.notification = Some((notification, Instant::now()));
+    }
+
+    /// Check and clear expired notifications
+    pub fn update_notifications(&mut self) {
+        if let Some((_, timestamp)) = self.notification
+            && timestamp.elapsed().as_secs() >= 4
+        {
+            self.notification = None;
+        }
+    }
+
+    /// Confirm and execute the pending kill
+    fn confirm_kill(&mut self) {
+        if let Some(pending) = self.pending_kill.take() {
+            match self.metrics.kill_process(&mut self.system, pending.pid) {
+                Ok(()) => {
+                    self.show_notification(Notification::Success(format!(
+                        "Killed {} (PID {})",
+                        pending.name, pending.pid
+                    )));
+                    // Update filtered processes after kill
+                    self.apply_sort_and_filter();
+                    // Adjust selection if needed
+                    if let Some(selected) = self.process_table_state.selected() {
+                        if selected >= self.filtered_processes.len() && !self.filtered_processes.is_empty() {
+                            self.process_table_state.select(Some(self.filtered_processes.len() - 1));
+                        }
+                    } else if !self.filtered_processes.is_empty() {
+                        self.process_table_state.select(Some(0));
+                    }
+                }
+                Err(e) => {
+                    self.show_notification(Notification::Error(e));
+                }
+            }
+        }
+    }
+
+    /// Cancel the pending kill
+    fn cancel_kill(&mut self) {
+        self.pending_kill = None;
     }
 
     fn apply_sort_and_filter(&mut self) {
@@ -210,6 +296,23 @@ impl App {
     }
 
     pub fn handle_key_event(&mut self, key: KeyEvent) {
+        // Update notification expiry first
+        self.update_notifications();
+
+        // Handle kill confirmation modal - blocks all other keys
+        if self.pending_kill.is_some() {
+            match (key.code, key.modifiers) {
+                (KeyCode::Char('y'), _) | (KeyCode::Enter, _) => {
+                    self.confirm_kill();
+                }
+                (KeyCode::Char('n'), _) | (KeyCode::Esc, _) => {
+                    self.cancel_kill();
+                }
+                _ => {}
+            }
+            return;
+        }
+
         // Handle search mode separately
         if self.search_mode {
             match (key.code, key.modifiers) {
@@ -243,8 +346,17 @@ impl App {
             (KeyCode::Char('c'), KeyModifiers::CONTROL) => {
                 self.should_quit = true;
             }
-            // Navigation
-            (KeyCode::Up, _) | (KeyCode::Char('k'), KeyModifiers::NONE) => {
+            // Kill process
+            (KeyCode::Char('k'), KeyModifiers::NONE) => {
+                if let Some(proc) = self.selected_process() {
+                    self.pending_kill = Some(PendingKill {
+                        pid: proc.pid,
+                        name: proc.name.clone(),
+                    });
+                }
+            }
+            // Navigation (k is now used for kill, so only arrow keys and j for down)
+            (KeyCode::Up, _) => {
                 self.move_selection(-1);
             }
             (KeyCode::Down, _) | (KeyCode::Char('j'), KeyModifiers::NONE) => {
@@ -289,6 +401,7 @@ impl App {
 mod tests {
     use super::{App, SortColumn};
     use crate::metrics::ProcessInfo;
+    use crossterm::event::{KeyEvent, KeyCode, KeyModifiers};
 
     fn create_test_app() -> App {
         let mut app = App {
@@ -315,6 +428,8 @@ mod tests {
             filtered_processes: vec![],
             system: crate::metrics::new_system(),
             last_selected_pid: None,
+            pending_kill: None,
+            notification: None,
         };
         app.apply_sort_and_filter();
         app
@@ -493,5 +608,183 @@ mod tests {
 
         // Selection should follow PID 100
         assert_eq!(app.process_table_state.selected(), Some(2)); // PID 100 is at index 2 in PID asc order
+    }
+
+    #[test]
+    fn test_app_pending_kill_snapshot_preserved() {
+        let mut app = create_test_app();
+        // Select firefox (PID 50)
+        app.process_table_state.select(Some(0));
+        app.last_selected_pid = Some(50);
+
+        // Press 'k' to open kill modal - this snapshots the PID
+        let key_k = KeyEvent::new(KeyCode::Char('k'), KeyModifiers::NONE);
+        app.handle_key_event(key_k);
+
+        // Verify modal is open with snapshotted PID
+        assert!(app.pending_kill.is_some());
+        let pending = app.pending_kill.as_ref().unwrap();
+        assert_eq!(pending.pid, 50);
+        assert_eq!(pending.name, "firefox");
+
+        // Even if we simulate a sort change (which would reorder), the pending kill should keep the original PID
+        app.toggle_sort(SortColumn::Pid); // This would move firefox to a different position
+        assert_eq!(app.pending_kill.as_ref().unwrap().pid, 50); // Still 50
+        assert_eq!(app.pending_kill.as_ref().unwrap().name, "firefox");
+    }
+
+    #[test]
+    fn test_app_kill_modal_blocks_navigation_keys() {
+        let mut app = create_test_app();
+        app.process_table_state.select(Some(0));
+        app.last_selected_pid = Some(50);
+
+        // Open kill modal
+        let key_k = KeyEvent::new(KeyCode::Char('k'), KeyModifiers::NONE);
+        app.handle_key_event(key_k);
+        assert!(app.pending_kill.is_some());
+
+        // Try navigation keys - should be blocked
+        let key_down = KeyEvent::new(KeyCode::Down, KeyModifiers::NONE);
+        app.handle_key_event(key_down);
+        // Selection should not change
+        assert_eq!(app.process_table_state.selected(), Some(0));
+
+        let key_up = KeyEvent::new(KeyCode::Up, KeyModifiers::NONE);
+        app.handle_key_event(key_up);
+        assert_eq!(app.process_table_state.selected(), Some(0));
+
+        // Try sort keys - should be blocked
+        let key_c = KeyEvent::new(KeyCode::Char('c'), KeyModifiers::NONE);
+        app.handle_key_event(key_c);
+        // Sort column should not change
+        assert_eq!(app.sort_column, SortColumn::Cpu);
+
+        // Try search - should be blocked
+        let key_slash = KeyEvent::new(KeyCode::Char('/'), KeyModifiers::NONE);
+        app.handle_key_event(key_slash);
+        assert!(!app.search_mode);
+
+        // Try quit - should be blocked
+        let key_q = KeyEvent::new(KeyCode::Char('q'), KeyModifiers::NONE);
+        app.handle_key_event(key_q);
+        assert!(!app.should_quit);
+    }
+
+    #[test]
+    fn test_app_kill_modal_confirm_with_y() {
+        let mut app = create_test_app();
+        app.process_table_state.select(Some(0));
+        app.last_selected_pid = Some(50);
+
+        // Open kill modal
+        let key_k = KeyEvent::new(KeyCode::Char('k'), KeyModifiers::NONE);
+        app.handle_key_event(key_k);
+        assert!(app.pending_kill.is_some());
+
+        // Confirm with 'y'
+        let key_y = KeyEvent::new(KeyCode::Char('y'), KeyModifiers::NONE);
+        app.handle_key_event(key_y);
+        // Modal should be closed
+        assert!(app.pending_kill.is_none());
+        // Note: actual kill would fail in test since process doesn't exist, but we test state transition
+    }
+
+    #[test]
+    fn test_app_kill_modal_confirm_with_enter() {
+        let mut app = create_test_app();
+        app.process_table_state.select(Some(0));
+        app.last_selected_pid = Some(50);
+
+        // Open kill modal
+        let key_k = KeyEvent::new(KeyCode::Char('k'), KeyModifiers::NONE);
+        app.handle_key_event(key_k);
+        assert!(app.pending_kill.is_some());
+
+        // Confirm with Enter
+        let key_enter = KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE);
+        app.handle_key_event(key_enter);
+        // Modal should be closed
+        assert!(app.pending_kill.is_none());
+    }
+
+    #[test]
+    fn test_app_kill_modal_cancel_with_n() {
+        let mut app = create_test_app();
+        app.process_table_state.select(Some(0));
+        app.last_selected_pid = Some(50);
+
+        // Open kill modal
+        let key_k = KeyEvent::new(KeyCode::Char('k'), KeyModifiers::NONE);
+        app.handle_key_event(key_k);
+        assert!(app.pending_kill.is_some());
+
+        // Cancel with 'n'
+        let key_n = KeyEvent::new(KeyCode::Char('n'), KeyModifiers::NONE);
+        app.handle_key_event(key_n);
+        // Modal should be closed
+        assert!(app.pending_kill.is_none());
+    }
+
+    #[test]
+    fn test_app_kill_modal_cancel_with_esc() {
+        let mut app = create_test_app();
+        app.process_table_state.select(Some(0));
+        app.last_selected_pid = Some(50);
+
+        // Open kill modal
+        let key_k = KeyEvent::new(KeyCode::Char('k'), KeyModifiers::NONE);
+        app.handle_key_event(key_k);
+        assert!(app.pending_kill.is_some());
+
+        // Cancel with Esc
+        let key_esc = KeyEvent::new(KeyCode::Esc, KeyModifiers::NONE);
+        app.handle_key_event(key_esc);
+        // Modal should be closed
+        assert!(app.pending_kill.is_none());
+    }
+
+    #[test]
+    fn test_app_k_key_only_works_in_normal_mode() {
+        let mut app = create_test_app();
+
+        // Enter search mode
+        let key_slash = KeyEvent::new(KeyCode::Char('/'), KeyModifiers::NONE);
+        app.handle_key_event(key_slash);
+        assert!(app.search_mode);
+
+        // Press 'k' in search mode - should be treated as search input, not kill
+        let key_k = KeyEvent::new(KeyCode::Char('k'), KeyModifiers::NONE);
+        app.handle_key_event(key_k);
+        assert!(app.search_mode);
+        assert_eq!(app.search_query, "k");
+        assert!(app.pending_kill.is_none());
+    }
+
+    #[test]
+    fn test_notification_colors() {
+        use crate::app::Notification;
+        use ratatui::style::Color;
+
+        let success = Notification::Success("test".to_string());
+        let error = Notification::Error("test".to_string());
+        let warning = Notification::Warning("test".to_string());
+
+        assert_eq!(success.color(), Color::Rgb(0x50, 0xfa, 0x7b));
+        assert_eq!(error.color(), Color::Rgb(0xff, 0x55, 0x55));
+        assert_eq!(warning.color(), Color::Rgb(0xff, 0xb8, 0x6c));
+    }
+
+    #[test]
+    fn test_notification_display() {
+        use crate::app::Notification;
+
+        let success = Notification::Success("Process killed".to_string());
+        let error = Notification::Error("Access denied".to_string());
+        let warning = Notification::Warning("High CPU".to_string());
+
+        assert_eq!(success.to_string(), "✓ Process killed");
+        assert_eq!(error.to_string(), "✗ Access denied");
+        assert_eq!(warning.to_string(), "⚠ High CPU");
     }
 }

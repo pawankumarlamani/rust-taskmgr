@@ -1,4 +1,4 @@
-use sysinfo::{System, CpuRefreshKind, MemoryRefreshKind, ProcessRefreshKind, ProcessesToUpdate, RefreshKind};
+use sysinfo::{System, CpuRefreshKind, MemoryRefreshKind, ProcessRefreshKind, ProcessesToUpdate, RefreshKind, Pid};
 
 #[derive(Debug, Clone, Default)]
 pub struct ProcessInfo {
@@ -34,6 +34,48 @@ impl Metrics {
         } else {
             (self.used_swap as f32 / self.total_swap as f32) * 100.0
         }
+    }
+
+    /// Kill a process by PID. Returns Ok(()) on success, or an error message string.
+    /// Guards against self-termination and handles common error cases.
+    pub fn kill_process(&mut self, sys: &mut System, pid: u32) -> Result<(), String> {
+        // Guard against self-termination
+        let self_pid = std::process::id();
+        if pid == self_pid {
+            return Err(format!("Cannot kill rust-taskmgr itself (PID {self_pid})"));
+        }
+
+        let pid = Pid::from_u32(pid);
+        let process = sys.processes().get(&pid).ok_or_else(|| {
+            format!("Process with PID {pid} not found (already exited?)")
+        })?;
+
+        // Attempt to kill the process
+        if !process.kill() {
+            return Err(format!(
+                "Failed to kill process {pid} ('{}'). Access denied or insufficient privileges.",
+                process.name().to_string_lossy()
+            ));
+        }
+
+        // Refresh the process list so the terminated row disappears immediately
+        sys.refresh_processes(ProcessesToUpdate::All, true);
+        self.processes = sys
+            .processes()
+            .values()
+            .map(|p| ProcessInfo {
+                pid: p.pid().as_u32(),
+                name: p.name().to_string_lossy().to_string(),
+                cpu_usage: p.cpu_usage(),
+                memory_mib: p.memory() as f32 / (1024.0 * 1024.0),
+            })
+            .collect();
+
+        // Re-apply default sort (CPU descending)
+        self.processes
+            .sort_by(|a, b| b.cpu_usage.partial_cmp(&a.cpu_usage).unwrap_or(std::cmp::Ordering::Equal));
+
+        Ok(())
     }
 }
 
