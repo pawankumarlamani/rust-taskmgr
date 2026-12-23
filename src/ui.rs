@@ -6,7 +6,7 @@ use ratatui::{
     Frame,
 };
 
-use crate::app::{App, SortColumn};
+use crate::app::{App, PortSortColumn, SortColumn, ViewTab};
 use crate::metrics::Metrics;
 
 const DARK_BG: Color = Color::Rgb(0x1e, 0x1e, 0x2e);
@@ -25,18 +25,25 @@ pub fn draw(frame: &mut Frame, app: &App) {
     let area = frame.area();
     frame.render_widget(background_block(), area);
 
-    // Main vertical split: compact system metrics on top, process table gets remaining space
+    // Main vertical split: tabs, system metrics, table, footer
     let main_chunks = Layout::default()
         .direction(Direction::Vertical)
         .constraints([
+            Constraint::Length(1),    // Tab bar
             Constraint::Length(6),    // System metrics (compact: header + 1 row for gauges + 2 rows for per-core grid)
-            Constraint::Min(6),       // Process table
+            Constraint::Min(6),       // Process/Port table
+            Constraint::Length(2),    // Footer
         ])
         .margin(1)
         .split(area);
 
-    draw_system_metrics(frame, app, main_chunks[0]);
-    draw_process_table(frame, app, main_chunks[1]);
+    draw_tab_bar(frame, app, main_chunks[0]);
+    draw_system_metrics(frame, app, main_chunks[1]);
+    match app.current_tab {
+        ViewTab::Processes => draw_process_table(frame, app, main_chunks[2]),
+        ViewTab::Ports => draw_port_table(frame, app, main_chunks[2]),
+    }
+    draw_footer(frame, app, main_chunks[3]);
 
     // Render kill confirmation modal on top
     if app.pending_kill.is_some() {
@@ -58,18 +65,49 @@ fn panel_block(title: &'static str) -> Block<'static> {
         .style(Style::default().bg(PANEL_BG))
 }
 
+fn draw_tab_bar(frame: &mut Frame, app: &App, area: Rect) {
+    let tabs = [
+        ("[1] Processes", app.current_tab == ViewTab::Processes),
+        ("[2] Ports", app.current_tab == ViewTab::Ports),
+    ];
+
+    let tab_chunks = Layout::default()
+        .direction(Direction::Horizontal)
+        .constraints(tabs.iter().map(|_| Constraint::Percentage(100 / tabs.len() as u16)).collect::<Vec<_>>())
+        .split(area);
+
+    for (i, (label, active)) in tabs.iter().enumerate() {
+        let style = if *active {
+            Style::default().fg(ACCENT_GREEN).bg(PANEL_BG).add_modifier(Modifier::BOLD)
+        } else {
+            Style::default().fg(MUTED).bg(DARK_BG)
+        };
+
+        let tab = Paragraph::new(*label)
+            .style(style)
+            .alignment(Alignment::Center)
+            .block(
+                Block::default()
+                    .borders(Borders::BOTTOM)
+                    .border_style(Style::default().fg(if *active { ACCENT_GREEN } else { MUTED }))
+                    .style(Style::default().bg(if *active { PANEL_BG } else { DARK_BG }))
+            );
+        frame.render_widget(tab, tab_chunks[i]);
+    }
+}
+
 fn draw_system_metrics(frame: &mut Frame, app: &App, area: Rect) {
     let chunks = Layout::default()
         .direction(Direction::Vertical)
         .constraints([
             Constraint::Length(1),    // Header
-            Constraint::Length(3),    // Horizontal bar: Total CPU | RAM | Swap
+            Constraint::Length(3),    // Horizontal bar: Total CPU | RAM | Swap | GPU
             Constraint::Length(2),    // Per-core CPU grid (2 rows max, 4 cores per row)
         ])
         .split(area);
 
     draw_header(frame, chunks[0]);
-    draw_horizontal_gauges(frame, chunks[1], &app.metrics);
+    draw_horizontal_gauges(frame, app, chunks[1]);
     draw_per_core_cpu_grid(frame, chunks[2], &app.metrics);
 }
 
@@ -81,20 +119,35 @@ fn draw_header(frame: &mut Frame, area: Rect) {
     frame.render_widget(title, area);
 }
 
-fn draw_horizontal_gauges(frame: &mut Frame, area: Rect, metrics: &Metrics) {
-    // Split into 3 equal columns for Total CPU, RAM, Swap
+fn draw_horizontal_gauges(frame: &mut Frame, app: &App, area: Rect) {
+    let gpu_available = app.metrics.gpu.is_some();
+    let gauge_count = if gpu_available { 4 } else { 3 };
+    let percentage = 100 / gauge_count;
+
+    let mut constraints = vec![
+        Constraint::Percentage(percentage), // Total CPU
+        Constraint::Percentage(percentage), // RAM
+        Constraint::Percentage(percentage), // Swap
+    ];
+    if gpu_available {
+        constraints.push(Constraint::Percentage(percentage)); // GPU
+    }
+
     let gauge_chunks = Layout::default()
         .direction(Direction::Horizontal)
-        .constraints([
-            Constraint::Percentage(34), // Total CPU
-            Constraint::Percentage(33), // RAM
-            Constraint::Percentage(33), // Swap
-        ])
+        .constraints(constraints)
         .split(area);
 
-    draw_total_cpu_gauge(frame, gauge_chunks[0], metrics);
-    draw_ram_gauge(frame, gauge_chunks[1], metrics);
-    draw_swap_gauge(frame, gauge_chunks[2], metrics);
+    let mut idx = 0;
+    draw_total_cpu_gauge(frame, gauge_chunks[idx], &app.metrics);
+    idx += 1;
+    draw_ram_gauge(frame, gauge_chunks[idx], &app.metrics);
+    idx += 1;
+    draw_swap_gauge(frame, gauge_chunks[idx], &app.metrics);
+    idx += 1;
+    if gpu_available {
+        draw_gpu_gauge(frame, gauge_chunks[idx], &app.metrics);
+    }
 }
 
 fn draw_total_cpu_gauge(frame: &mut Frame, area: Rect, metrics: &Metrics) {
@@ -147,6 +200,36 @@ fn draw_swap_gauge(frame: &mut Frame, area: Rect, metrics: &Metrics) {
         .gauge_style(Style::default().fg(ACCENT_PURPLE).bg(PANEL_BG))
         .label(format!("{:.1} / {:.1} MiB ({:.1}%)", used_mib, total_mib, percent))
         .ratio((percent.clamp(0.0, 100.0) / 100.0) as f64)
+        .block(Block::default().borders(Borders::NONE).style(Style::default().bg(PANEL_BG)));
+    frame.render_widget(gauge, inner);
+}
+
+fn draw_gpu_gauge(frame: &mut Frame, area: Rect, metrics: &Metrics) {
+    let Some(gpu) = &metrics.gpu else { return };
+
+    let block = panel_block("GPU");
+    let inner = block.inner(area);
+    frame.render_widget(block, area);
+
+    let gpu_percent = gpu.gpu_utilization.clamp(0.0, 100.0);
+    let vram_percent = if gpu.vram_total_mib > 0.0 {
+        (gpu.vram_used_mib / gpu.vram_total_mib * 100.0).clamp(0.0, 100.0)
+    } else {
+        0.0
+    };
+
+    // Use GPU utilization as the main gauge, show VRAM and temp in label
+    let label = format!(
+        "{} | GPU {:.1}% | VRAM {:.0}/{:.0} MiB ({:.1}%) | {:.0}°C",
+        gpu.name, gpu_percent, gpu.vram_used_mib, gpu.vram_total_mib, vram_percent, gpu.temperature_c
+    );
+
+    let color = if gpu_percent > 80.0 { ACCENT_RED } else if gpu_percent > 50.0 { ACCENT_ORANGE } else { ACCENT_GREEN };
+
+    let gauge = Gauge::default()
+        .gauge_style(Style::default().fg(color).bg(PANEL_BG))
+        .label(label)
+        .ratio((gpu_percent / 100.0) as f64)
         .block(Block::default().borders(Borders::NONE).style(Style::default().bg(PANEL_BG)));
     frame.render_widget(gauge, inner);
 }
@@ -214,7 +297,6 @@ fn draw_process_table(frame: &mut Frame, app: &App, area: Rect) {
         .constraints([
             Constraint::Length(if app.search_mode || !app.search_query.is_empty() { 3 } else { 0 }),
             Constraint::Min(5),
-            Constraint::Length(2), // Footer
         ])
         .split(area);
 
@@ -225,9 +307,24 @@ fn draw_process_table(frame: &mut Frame, app: &App, area: Rect) {
 
     // Process table
     draw_table(frame, app, chunks[1]);
+}
 
-    // Footer
-    draw_footer(frame, app, chunks[2]);
+fn draw_port_table(frame: &mut Frame, app: &App, area: Rect) {
+    let chunks = Layout::default()
+        .direction(Direction::Vertical)
+        .constraints([
+            Constraint::Length(if app.search_mode || !app.search_query.is_empty() { 3 } else { 0 }),
+            Constraint::Min(5),
+        ])
+        .split(area);
+
+    // Search bar
+    if app.search_mode || !app.search_query.is_empty() {
+        draw_search_bar(frame, app, chunks[0]);
+    }
+
+    // Port table
+    draw_port_table_inner(frame, app, chunks[1]);
 }
 
 fn draw_search_bar(frame: &mut Frame, app: &App, area: Rect) {
@@ -343,6 +440,94 @@ fn draw_table(frame: &mut Frame, app: &App, area: Rect) {
     frame.render_stateful_widget(table, inner, &mut app.process_table_state.clone());
 }
 
+fn draw_port_table_inner(frame: &mut Frame, app: &App, area: Rect) {
+    let block = panel_block("Listening Ports");
+    let inner = block.inner(area);
+    frame.render_widget(block, area);
+
+    if app.filtered_ports.is_empty() {
+        let msg = Paragraph::new("No listening ports found")
+            .style(Style::default().fg(MUTED).bg(PANEL_BG))
+            .alignment(Alignment::Center);
+        frame.render_widget(msg, inner);
+        return;
+    }
+
+    // Header row with sort indicators
+    let header_cells = ["Port", "Protocol", "Local Address", "PID", "Process Name"]
+        .iter()
+        .enumerate()
+        .map(|(i, &title)| {
+            let sort_column = match i {
+                0 => PortSortColumn::Port,
+                1 => PortSortColumn::Protocol,
+                2 => PortSortColumn::LocalAddress,
+                3 => PortSortColumn::Pid,
+                4 => PortSortColumn::ProcessName,
+                _ => return Span::styled(title, Style::default().fg(ACCENT_CYAN).add_modifier(Modifier::BOLD)),
+            };
+            let is_active = app.port_sort_column == sort_column;
+            let indicator = if is_active {
+                if app.port_sort_ascending { " ▲" } else { " ▼" }
+            } else {
+                ""
+            };
+            Span::styled(
+                format!("{}{}", title, indicator),
+                Style::default()
+                    .fg(if is_active { ACCENT_GREEN } else { ACCENT_CYAN })
+                    .add_modifier(Modifier::BOLD),
+            )
+        })
+        .collect::<Vec<_>>();
+
+    let header = Row::new(header_cells)
+        .style(Style::default().fg(ACCENT_CYAN).add_modifier(Modifier::BOLD))
+        .height(1);
+
+    // Data rows
+    let rows: Vec<Row> = app
+        .filtered_ports
+        .iter()
+        .enumerate()
+        .map(|(i, p)| {
+            let style = if app.port_table_state.selected() == Some(i) {
+                Style::default().fg(FG).bg(SELECTED_BG).add_modifier(Modifier::BOLD)
+            } else if i % 2 == 0 {
+                Style::default().fg(FG).bg(PANEL_BG)
+            } else {
+                Style::default().fg(FG).bg(Color::Rgb(0x2d, 0x2f, 0x3e))
+            };
+
+            Row::new(vec![
+                Span::styled(p.port.to_string(), style),
+                Span::styled(p.protocol.to_string(), style),
+                Span::styled(p.local_address.clone(), style),
+                Span::styled(p.pid.to_string(), style),
+                Span::styled(p.process_name.clone(), style),
+            ])
+            .style(style)
+            .height(1)
+        })
+        .collect();
+
+    let widths = [
+        Constraint::Length(8),   // Port
+        Constraint::Length(10),  // Protocol
+        Constraint::Min(20),     // Local Address
+        Constraint::Length(8),   // PID
+        Constraint::Min(20),     // Process Name
+    ];
+
+    let table = Table::new(rows, widths)
+        .header(header)
+        .block(Block::default().borders(Borders::NONE).style(Style::default().bg(PANEL_BG)))
+        .row_highlight_style(Style::default().bg(SELECTED_BG).add_modifier(Modifier::BOLD))
+        .column_spacing(1);
+
+    frame.render_stateful_widget(table, inner, &mut app.port_table_state.clone());
+}
+
 fn draw_footer(frame: &mut Frame, app: &App, area: Rect) {
     // Show notification if active, otherwise keybinding hints
     let (text, color) = if let Some((notification, _)) = &app.notification {
@@ -350,7 +535,16 @@ fn draw_footer(frame: &mut Frame, app: &App, area: Rect) {
     } else if app.search_mode {
         ("Type to filter | Enter: keep filter | Esc: clear filter | q: type 'q'".to_string(), MUTED)
     } else {
-        ("↑/k ↓/j: Navigate | PgUp/PgDown: Page | Home/End: Jump | c/m/p/n: Sort | /: Search | k: Kill | q/Esc: Quit".to_string(), MUTED)
+        match app.current_tab {
+            ViewTab::Processes => (
+                "Tab: View | ↑/k ↓/j: Navigate | PgUp/PgDown: Page | Home/End: Jump | c/m/p/n: Sort | /: Search | k: Kill | q/Esc: Quit".to_string(),
+                MUTED
+            ),
+            ViewTab::Ports => (
+                "Tab: View | ↑/k ↓/j: Navigate | PgUp/PgDown: Page | Home/End: Jump | p/o/a/i/n: Sort | /: Search | k: Kill | q/Esc: Quit".to_string(),
+                MUTED
+            ),
+        }
     };
 
     let footer = Paragraph::new(text)

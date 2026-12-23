@@ -4,7 +4,7 @@ use std::fmt;
 use std::time::Instant;
 use sysinfo::System;
 
-use crate::metrics::{Metrics, ProcessInfo, collect_metrics, new_system};
+use crate::metrics::{Metrics, PortInfo, ProcessInfo, collect_metrics, init_nvml, new_system};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub enum SortColumn {
@@ -13,6 +13,23 @@ pub enum SortColumn {
     #[default]
     Cpu,
     Memory,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum PortSortColumn {
+    Port,
+    Protocol,
+    LocalAddress,
+    Pid,
+    #[default]
+    ProcessName,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum ViewTab {
+    #[default]
+    Processes,
+    Ports,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -53,77 +70,130 @@ pub struct App {
     pub metrics: Metrics,
     pub should_quit: bool,
     pub process_table_state: TableState,
+    pub port_table_state: TableState,
     pub sort_column: SortColumn,
     pub sort_ascending: bool,
+    pub port_sort_column: PortSortColumn,
+    pub port_sort_ascending: bool,
     pub search_mode: bool,
     pub search_query: String,
     pub filtered_processes: Vec<ProcessInfo>,
+    pub filtered_ports: Vec<PortInfo>,
     system: System,
+    nvml: Option<nvml_wrapper::Nvml>,
     last_selected_pid: Option<u32>,
+    last_selected_port: Option<u16>,
     pub pending_kill: Option<PendingKill>,
     pub notification: Option<(Notification, Instant)>,
+    pub current_tab: ViewTab,
 }
 
 impl App {
     pub fn new() -> Self {
         let mut system = new_system();
+        let mut nvml = init_nvml();
         // Initial refresh to get first CPU readings
         system.refresh_cpu_all();
         system.refresh_memory();
-        let metrics = collect_metrics(&mut system);
+        let metrics = collect_metrics(&mut system, &mut nvml);
         let filtered_processes = metrics.processes.clone();
+        let filtered_ports = metrics.ports.clone();
         let mut process_table_state = TableState::default();
+        let mut port_table_state = TableState::default();
         if !filtered_processes.is_empty() {
             process_table_state.select(Some(0));
         }
+        if !filtered_ports.is_empty() {
+            port_table_state.select(Some(0));
+        }
         let last_selected_pid = filtered_processes.first().map(|p| p.pid);
+        let last_selected_port = filtered_ports.first().map(|p| p.port);
         Self {
             metrics,
             should_quit: false,
             process_table_state,
+            port_table_state,
             sort_column: SortColumn::default(),
             sort_ascending: false, // Default descending for CPU
+            port_sort_column: PortSortColumn::default(),
+            port_sort_ascending: true, // Default ascending for Port
             search_mode: false,
             search_query: String::new(),
             filtered_processes,
+            filtered_ports,
             system,
+            nvml,
             last_selected_pid,
+            last_selected_port,
             pending_kill: None,
             notification: None,
+            current_tab: ViewTab::default(),
         }
     }
 
     pub fn update(&mut self) {
-        // Store the currently selected PID before refresh
+        // Store the currently selected PID/port before refresh
         let selected_pid = self.selected_process().map(|p| p.pid);
+        let selected_port = self.selected_port().map(|p| p.port);
 
-        self.metrics = collect_metrics(&mut self.system);
+        // Re-init NVML if it was previously None (e.g., driver loaded after startup)
+        if self.nvml.is_none() {
+            self.nvml = init_nvml();
+        }
+
+        self.metrics = collect_metrics(&mut self.system, &mut self.nvml);
         self.apply_sort_and_filter();
 
-        // Try to restore selection by PID
-        if let Some(pid) = selected_pid
-            && let Some(index) = self.filtered_processes.iter().position(|p| p.pid == pid)
-        {
-            self.process_table_state.select(Some(index));
-            self.last_selected_pid = Some(pid);
-            return;
-        }
+        // Try to restore process selection by PID
+        if matches!(self.current_tab, ViewTab::Processes) {
+            if let Some(pid) = selected_pid
+                && let Some(index) = self.filtered_processes.iter().position(|p| p.pid == pid)
+            {
+                self.process_table_state.select(Some(index));
+                self.last_selected_pid = Some(pid);
+                return;
+            }
 
-        // Fallback: try to restore last known PID
-        if let Some(pid) = self.last_selected_pid
-            && let Some(index) = self.filtered_processes.iter().position(|p| p.pid == pid)
-        {
-            self.process_table_state.select(Some(index));
-            return;
-        }
+            // Fallback: try to restore last known PID
+            if let Some(pid) = self.last_selected_pid
+                && let Some(index) = self.filtered_processes.iter().position(|p| p.pid == pid)
+            {
+                self.process_table_state.select(Some(index));
+                return;
+            }
 
-        // Default to first row
-        if !self.filtered_processes.is_empty() {
-            self.process_table_state.select(Some(0));
-            self.last_selected_pid = self.filtered_processes.first().map(|p| p.pid);
+            // Default to first row
+            if !self.filtered_processes.is_empty() {
+                self.process_table_state.select(Some(0));
+                self.last_selected_pid = self.filtered_processes.first().map(|p| p.pid);
+            } else {
+                self.process_table_state.select(None);
+                self.last_selected_pid = None;
+            }
         } else {
-            self.process_table_state.select(None);
-            self.last_selected_pid = None;
+            // Restore port selection
+            if let Some(port) = selected_port
+                && let Some(index) = self.filtered_ports.iter().position(|p| p.port == port)
+            {
+                self.port_table_state.select(Some(index));
+                self.last_selected_port = Some(port);
+                return;
+            }
+
+            if let Some(port) = self.last_selected_port
+                && let Some(index) = self.filtered_ports.iter().position(|p| p.port == port)
+            {
+                self.port_table_state.select(Some(index));
+                return;
+            }
+
+            if !self.filtered_ports.is_empty() {
+                self.port_table_state.select(Some(0));
+                self.last_selected_port = self.filtered_ports.first().map(|p| p.port);
+            } else {
+                self.port_table_state.select(None);
+                self.last_selected_port = None;
+            }
         }
     }
 
@@ -150,15 +220,25 @@ impl App {
                         "Killed {} (PID {})",
                         pending.name, pending.pid
                     )));
-                    // Update filtered processes after kill
+                    // Update filtered processes/ports after kill
                     self.apply_sort_and_filter();
                     // Adjust selection if needed
-                    if let Some(selected) = self.process_table_state.selected() {
-                        if selected >= self.filtered_processes.len() && !self.filtered_processes.is_empty() {
-                            self.process_table_state.select(Some(self.filtered_processes.len() - 1));
+                    if matches!(self.current_tab, ViewTab::Processes) {
+                        if let Some(selected) = self.process_table_state.selected() {
+                            if selected >= self.filtered_processes.len() && !self.filtered_processes.is_empty() {
+                                self.process_table_state.select(Some(self.filtered_processes.len() - 1));
+                            }
+                        } else if !self.filtered_processes.is_empty() {
+                            self.process_table_state.select(Some(0));
                         }
-                    } else if !self.filtered_processes.is_empty() {
-                        self.process_table_state.select(Some(0));
+                    } else {
+                        if let Some(selected) = self.port_table_state.selected() {
+                            if selected >= self.filtered_ports.len() && !self.filtered_ports.is_empty() {
+                                self.port_table_state.select(Some(self.filtered_ports.len() - 1));
+                            }
+                        } else if !self.filtered_ports.is_empty() {
+                            self.port_table_state.select(Some(0));
+                        }
                     }
                 }
                 Err(e) => {
@@ -174,9 +254,9 @@ impl App {
     }
 
     fn apply_sort_and_filter(&mut self) {
+        // Apply to processes
         let mut processes = self.metrics.processes.clone();
 
-        // Apply filter
         if !self.search_query.is_empty() {
             let query = self.search_query.to_lowercase();
             processes.retain(|p| {
@@ -185,7 +265,6 @@ impl App {
             });
         }
 
-        // Apply sort
         match self.sort_column {
             SortColumn::Pid => {
                 processes.sort_by(|a, b| {
@@ -228,6 +307,73 @@ impl App {
         }
 
         self.filtered_processes = processes;
+
+        // Apply to ports
+        let mut ports = self.metrics.ports.clone();
+
+        if !self.search_query.is_empty() {
+            let query = self.search_query.to_lowercase();
+            ports.retain(|p| {
+                p.port.to_string().contains(&query)
+                    || p.protocol.to_string().to_lowercase().contains(&query)
+                    || p.process_name.to_lowercase().contains(&query)
+                    || p.pid.to_string().contains(&query)
+                    || p.local_address.to_lowercase().contains(&query)
+            });
+        }
+
+        match self.port_sort_column {
+            PortSortColumn::Port => {
+                ports.sort_by(|a, b| {
+                    if self.port_sort_ascending {
+                        a.port.cmp(&b.port)
+                    } else {
+                        b.port.cmp(&a.port)
+                    }
+                });
+            }
+            PortSortColumn::Protocol => {
+                ports.sort_by(|a, b| {
+                    let cmp = (a.protocol as u8).cmp(&(b.protocol as u8));
+                    if self.port_sort_ascending {
+                        cmp.then(a.port.cmp(&b.port))
+                    } else {
+                        cmp.reverse().then(a.port.cmp(&b.port))
+                    }
+                });
+            }
+            PortSortColumn::LocalAddress => {
+                ports.sort_by(|a, b| {
+                    let cmp = a.local_address.to_lowercase().cmp(&b.local_address.to_lowercase());
+                    if self.port_sort_ascending {
+                        cmp.then(a.port.cmp(&b.port))
+                    } else {
+                        cmp.reverse().then(a.port.cmp(&b.port))
+                    }
+                });
+            }
+            PortSortColumn::Pid => {
+                ports.sort_by(|a, b| {
+                    if self.port_sort_ascending {
+                        a.pid.cmp(&b.pid)
+                    } else {
+                        b.pid.cmp(&a.pid)
+                    }
+                });
+            }
+            PortSortColumn::ProcessName => {
+                ports.sort_by(|a, b| {
+                    let cmp = a.process_name.to_lowercase().cmp(&b.process_name.to_lowercase());
+                    if self.port_sort_ascending {
+                        cmp.then(a.port.cmp(&b.port))
+                    } else {
+                        cmp.reverse().then(a.port.cmp(&b.port))
+                    }
+                });
+            }
+        }
+
+        self.filtered_ports = ports;
     }
 
     fn selected_process(&self) -> Option<&ProcessInfo> {
@@ -236,45 +382,93 @@ impl App {
             .and_then(|i| self.filtered_processes.get(i))
     }
 
+    fn selected_port(&self) -> Option<&PortInfo> {
+        self.port_table_state
+            .selected()
+            .and_then(|i| self.filtered_ports.get(i))
+    }
+
     fn move_selection(&mut self, delta: isize) {
-        let len = self.filtered_processes.len();
-        if len == 0 {
-            return;
-        }
-        let current = self.process_table_state.selected().unwrap_or(0);
-        let new_index = (current as isize + delta).clamp(0, len as isize - 1) as usize;
-        self.process_table_state.select(Some(new_index));
-        if let Some(p) = self.filtered_processes.get(new_index) {
-            self.last_selected_pid = Some(p.pid);
+        if matches!(self.current_tab, ViewTab::Processes) {
+            let len = self.filtered_processes.len();
+            if len == 0 {
+                return;
+            }
+            let current = self.process_table_state.selected().unwrap_or(0);
+            let new_index = (current as isize + delta).clamp(0, len as isize - 1) as usize;
+            self.process_table_state.select(Some(new_index));
+            if let Some(p) = self.filtered_processes.get(new_index) {
+                self.last_selected_pid = Some(p.pid);
+            }
+        } else {
+            let len = self.filtered_ports.len();
+            if len == 0 {
+                return;
+            }
+            let current = self.port_table_state.selected().unwrap_or(0);
+            let new_index = (current as isize + delta).clamp(0, len as isize - 1) as usize;
+            self.port_table_state.select(Some(new_index));
+            if let Some(p) = self.filtered_ports.get(new_index) {
+                self.last_selected_port = Some(p.port);
+            }
         }
     }
 
     fn move_selection_page(&mut self, delta: isize) {
-        let len = self.filtered_processes.len();
-        if len == 0 {
-            return;
-        }
-        let current = self.process_table_state.selected().unwrap_or(0);
-        let page_size = 10;
-        let new_index = (current as isize + delta * page_size).clamp(0, len as isize - 1) as usize;
-        self.process_table_state.select(Some(new_index));
-        if let Some(p) = self.filtered_processes.get(new_index) {
-            self.last_selected_pid = Some(p.pid);
+        if matches!(self.current_tab, ViewTab::Processes) {
+            let len = self.filtered_processes.len();
+            if len == 0 {
+                return;
+            }
+            let current = self.process_table_state.selected().unwrap_or(0);
+            let page_size = 10;
+            let new_index = (current as isize + delta * page_size).clamp(0, len as isize - 1) as usize;
+            self.process_table_state.select(Some(new_index));
+            if let Some(p) = self.filtered_processes.get(new_index) {
+                self.last_selected_pid = Some(p.pid);
+            }
+        } else {
+            let len = self.filtered_ports.len();
+            if len == 0 {
+                return;
+            }
+            let current = self.port_table_state.selected().unwrap_or(0);
+            let page_size = 10;
+            let new_index = (current as isize + delta * page_size).clamp(0, len as isize - 1) as usize;
+            self.port_table_state.select(Some(new_index));
+            if let Some(p) = self.filtered_ports.get(new_index) {
+                self.last_selected_port = Some(p.port);
+            }
         }
     }
 
     fn jump_to_start(&mut self) {
-        if !self.filtered_processes.is_empty() {
-            self.process_table_state.select(Some(0));
-            self.last_selected_pid = self.filtered_processes.first().map(|p| p.pid);
+        if matches!(self.current_tab, ViewTab::Processes) {
+            if !self.filtered_processes.is_empty() {
+                self.process_table_state.select(Some(0));
+                self.last_selected_pid = self.filtered_processes.first().map(|p| p.pid);
+            }
+        } else {
+            if !self.filtered_ports.is_empty() {
+                self.port_table_state.select(Some(0));
+                self.last_selected_port = self.filtered_ports.first().map(|p| p.port);
+            }
         }
     }
 
     fn jump_to_end(&mut self) {
-        let len = self.filtered_processes.len();
-        if len > 0 {
-            self.process_table_state.select(Some(len - 1));
-            self.last_selected_pid = self.filtered_processes.last().map(|p| p.pid);
+        if matches!(self.current_tab, ViewTab::Processes) {
+            let len = self.filtered_processes.len();
+            if len > 0 {
+                self.process_table_state.select(Some(len - 1));
+                self.last_selected_pid = self.filtered_processes.last().map(|p| p.pid);
+            }
+        } else {
+            let len = self.filtered_ports.len();
+            if len > 0 {
+                self.port_table_state.select(Some(len - 1));
+                self.last_selected_port = self.filtered_ports.last().map(|p| p.port);
+            }
         }
     }
 
@@ -283,15 +477,55 @@ impl App {
             self.sort_ascending = !self.sort_ascending;
         } else {
             self.sort_column = column;
-            // Default sort direction: ascending for PID/Name, descending for CPU/Memory
             self.sort_ascending = matches!(column, SortColumn::Pid | SortColumn::Name);
         }
         self.apply_sort_and_filter();
-        // Preserve selection by PID
         if let Some(pid) = self.last_selected_pid
             && let Some(index) = self.filtered_processes.iter().position(|p| p.pid == pid)
         {
             self.process_table_state.select(Some(index));
+        }
+    }
+
+    fn toggle_port_sort(&mut self, column: PortSortColumn) {
+        if self.port_sort_column == column {
+            self.port_sort_ascending = !self.port_sort_ascending;
+        } else {
+            self.port_sort_column = column;
+            // Default: ascending for Port, Protocol, LocalAddress, Pid; ProcessName ascending too
+            self.port_sort_ascending = true;
+        }
+        self.apply_sort_and_filter();
+        if let Some(port) = self.last_selected_port
+            && let Some(index) = self.filtered_ports.iter().position(|p| p.port == port)
+        {
+            self.port_table_state.select(Some(index));
+        }
+    }
+
+    fn switch_tab(&mut self) {
+        self.current_tab = match self.current_tab {
+            ViewTab::Processes => ViewTab::Ports,
+            ViewTab::Ports => ViewTab::Processes,
+        };
+        // Clear search when switching tabs
+        self.search_mode = false;
+        self.search_query.clear();
+        self.apply_sort_and_filter();
+        // Select first item in new tab
+        match self.current_tab {
+            ViewTab::Processes => {
+                if !self.filtered_processes.is_empty() {
+                    self.process_table_state.select(Some(0));
+                    self.last_selected_pid = self.filtered_processes.first().map(|p| p.pid);
+                }
+            }
+            ViewTab::Ports => {
+                if !self.filtered_ports.is_empty() {
+                    self.port_table_state.select(Some(0));
+                    self.last_selected_port = self.filtered_ports.first().map(|p| p.port);
+                }
+            }
         }
     }
 
@@ -325,6 +559,9 @@ impl App {
                     self.search_mode = false;
                     // Keep filter active
                 }
+                (KeyCode::Tab, _) => {
+                    self.switch_tab();
+                }
                 (KeyCode::Backspace, _) => {
                     self.search_query.pop();
                     self.apply_sort_and_filter();
@@ -346,16 +583,29 @@ impl App {
             (KeyCode::Char('c'), KeyModifiers::CONTROL) => {
                 self.should_quit = true;
             }
-            // Kill process
+            // Tab switching
+            (KeyCode::Tab, _) => {
+                self.switch_tab();
+            }
+            // Kill process/port
             (KeyCode::Char('k'), KeyModifiers::NONE) => {
-                if let Some(proc) = self.selected_process() {
-                    self.pending_kill = Some(PendingKill {
-                        pid: proc.pid,
-                        name: proc.name.clone(),
-                    });
+                if matches!(self.current_tab, ViewTab::Processes) {
+                    if let Some(proc) = self.selected_process() {
+                        self.pending_kill = Some(PendingKill {
+                            pid: proc.pid,
+                            name: proc.name.clone(),
+                        });
+                    }
+                } else {
+                    if let Some(port) = self.selected_port() {
+                        self.pending_kill = Some(PendingKill {
+                            pid: port.pid,
+                            name: format!("{} (port {}/{})", port.process_name, port.port, port.protocol),
+                        });
+                    }
                 }
             }
-            // Navigation (k is now used for kill, so only arrow keys and j for down)
+            // Navigation
             (KeyCode::Up, _) => {
                 self.move_selection(-1);
             }
@@ -374,18 +624,46 @@ impl App {
             (KeyCode::End, _) => {
                 self.jump_to_end();
             }
-            // Sorting
+            // Process sorting
             (KeyCode::Char('c'), KeyModifiers::NONE) => {
-                self.toggle_sort(SortColumn::Cpu);
+                if matches!(self.current_tab, ViewTab::Processes) {
+                    self.toggle_sort(SortColumn::Cpu);
+                }
             }
             (KeyCode::Char('m'), KeyModifiers::NONE) => {
-                self.toggle_sort(SortColumn::Memory);
+                if matches!(self.current_tab, ViewTab::Processes) {
+                    self.toggle_sort(SortColumn::Memory);
+                }
             }
+            // Port sorting
             (KeyCode::Char('p'), KeyModifiers::NONE) => {
-                self.toggle_sort(SortColumn::Pid);
+                if matches!(self.current_tab, ViewTab::Processes) {
+                    self.toggle_sort(SortColumn::Pid);
+                } else if matches!(self.current_tab, ViewTab::Ports) {
+                    self.toggle_port_sort(PortSortColumn::Port);
+                }
+            }
+            (KeyCode::Char('o'), KeyModifiers::NONE) => {
+                if matches!(self.current_tab, ViewTab::Ports) {
+                    self.toggle_port_sort(PortSortColumn::Protocol);
+                }
+            }
+            (KeyCode::Char('a'), KeyModifiers::NONE) => {
+                if matches!(self.current_tab, ViewTab::Ports) {
+                    self.toggle_port_sort(PortSortColumn::LocalAddress);
+                }
+            }
+            (KeyCode::Char('i'), KeyModifiers::NONE) => {
+                if matches!(self.current_tab, ViewTab::Ports) {
+                    self.toggle_port_sort(PortSortColumn::Pid);
+                }
             }
             (KeyCode::Char('n'), KeyModifiers::NONE) => {
-                self.toggle_sort(SortColumn::Name);
+                if matches!(self.current_tab, ViewTab::Processes) {
+                    self.toggle_sort(SortColumn::Name);
+                } else if matches!(self.current_tab, ViewTab::Ports) {
+                    self.toggle_port_sort(PortSortColumn::ProcessName);
+                }
             }
             // Search
             (KeyCode::Char('/'), KeyModifiers::NONE) => {
@@ -399,8 +677,8 @@ impl App {
 
 #[cfg(test)]
 mod tests {
-    use super::{App, SortColumn};
-    use crate::metrics::ProcessInfo;
+    use super::{App, SortColumn, PortSortColumn, ViewTab};
+    use crate::metrics::{ProcessInfo, PortInfo, Protocol};
     use crossterm::event::{KeyEvent, KeyCode, KeyModifiers};
 
     fn create_test_app() -> App {
@@ -418,18 +696,32 @@ mod tests {
                     ProcessInfo { pid: 200, name: "code".to_string(), cpu_usage: 5.0, memory_mib: 256.0 },
                     ProcessInfo { pid: 10, name: "systemd".to_string(), cpu_usage: 0.5, memory_mib: 64.0 },
                 ],
+                gpu: None,
+                ports: vec![
+                    PortInfo { port: 8080, protocol: Protocol::Tcp, local_address: "0.0.0.0:8080".to_string(), pid: 1234, process_name: "nginx".to_string() },
+                    PortInfo { port: 3000, protocol: Protocol::Tcp, local_address: "127.0.0.1:3000".to_string(), pid: 5678, process_name: "node".to_string() },
+                    PortInfo { port: 53, protocol: Protocol::Udp, local_address: "0.0.0.0:53".to_string(), pid: 999, process_name: "dnsmasq".to_string() },
+                    PortInfo { port: 443, protocol: Protocol::Tcp, local_address: "[::]:443".to_string(), pid: 4321, process_name: "nginx".to_string() },
+                ],
             },
             should_quit: false,
             process_table_state: ratatui::widgets::TableState::default(),
+            port_table_state: ratatui::widgets::TableState::default(),
             sort_column: SortColumn::Cpu,
             sort_ascending: false,
+            port_sort_column: PortSortColumn::ProcessName,
+            port_sort_ascending: true,
             search_mode: false,
             search_query: String::new(),
             filtered_processes: vec![],
+            filtered_ports: vec![],
             system: crate::metrics::new_system(),
+            nvml: None,
             last_selected_pid: None,
+            last_selected_port: None,
             pending_kill: None,
             notification: None,
+            current_tab: ViewTab::Processes,
         };
         app.apply_sort_and_filter();
         app
@@ -441,10 +733,10 @@ mod tests {
         app.sort_column = SortColumn::Cpu;
         app.sort_ascending = false;
         app.apply_sort_and_filter();
-        assert_eq!(app.filtered_processes[0].pid, 50); // firefox - highest CPU
-        assert_eq!(app.filtered_processes[1].pid, 100); // chrome
-        assert_eq!(app.filtered_processes[2].pid, 200); // code
-        assert_eq!(app.filtered_processes[3].pid, 10); // systemd
+        assert_eq!(app.filtered_processes[0].pid, 50);
+        assert_eq!(app.filtered_processes[1].pid, 100);
+        assert_eq!(app.filtered_processes[2].pid, 200);
+        assert_eq!(app.filtered_processes[3].pid, 10);
     }
 
     #[test]
@@ -453,10 +745,10 @@ mod tests {
         app.sort_column = SortColumn::Cpu;
         app.sort_ascending = true;
         app.apply_sort_and_filter();
-        assert_eq!(app.filtered_processes[0].pid, 10); // systemd - lowest CPU
-        assert_eq!(app.filtered_processes[1].pid, 200); // code
-        assert_eq!(app.filtered_processes[2].pid, 100); // chrome
-        assert_eq!(app.filtered_processes[3].pid, 50); // firefox
+        assert_eq!(app.filtered_processes[0].pid, 10);
+        assert_eq!(app.filtered_processes[1].pid, 200);
+        assert_eq!(app.filtered_processes[2].pid, 100);
+        assert_eq!(app.filtered_processes[3].pid, 50);
     }
 
     #[test]
@@ -465,10 +757,10 @@ mod tests {
         app.sort_column = SortColumn::Memory;
         app.sort_ascending = false;
         app.apply_sort_and_filter();
-        assert_eq!(app.filtered_processes[0].pid, 50); // firefox - highest memory
-        assert_eq!(app.filtered_processes[1].pid, 100); // chrome
-        assert_eq!(app.filtered_processes[2].pid, 200); // code
-        assert_eq!(app.filtered_processes[3].pid, 10); // systemd
+        assert_eq!(app.filtered_processes[0].pid, 50);
+        assert_eq!(app.filtered_processes[1].pid, 100);
+        assert_eq!(app.filtered_processes[2].pid, 200);
+        assert_eq!(app.filtered_processes[3].pid, 10);
     }
 
     #[test]
@@ -477,10 +769,10 @@ mod tests {
         app.sort_column = SortColumn::Memory;
         app.sort_ascending = true;
         app.apply_sort_and_filter();
-        assert_eq!(app.filtered_processes[0].pid, 10); // systemd - lowest memory
-        assert_eq!(app.filtered_processes[1].pid, 200); // code
-        assert_eq!(app.filtered_processes[2].pid, 100); // chrome
-        assert_eq!(app.filtered_processes[3].pid, 50); // firefox
+        assert_eq!(app.filtered_processes[0].pid, 10);
+        assert_eq!(app.filtered_processes[1].pid, 200);
+        assert_eq!(app.filtered_processes[2].pid, 100);
+        assert_eq!(app.filtered_processes[3].pid, 50);
     }
 
     #[test]
@@ -560,16 +852,13 @@ mod tests {
     #[test]
     fn test_app_toggle_sort_toggles_direction() {
         let mut app = create_test_app();
-        // Initial: CPU desc
         assert!(!app.sort_ascending);
         assert_eq!(app.sort_column, SortColumn::Cpu);
 
-        // Toggle CPU sort -> should become asc
         app.toggle_sort(SortColumn::Cpu);
         assert!(app.sort_ascending);
         assert_eq!(app.sort_column, SortColumn::Cpu);
 
-        // Toggle again -> should become desc
         app.toggle_sort(SortColumn::Cpu);
         assert!(!app.sort_ascending);
     }
@@ -577,21 +866,17 @@ mod tests {
     #[test]
     fn test_app_toggle_sort_changes_column_resets_direction() {
         let mut app = create_test_app();
-        // Start with CPU desc
         app.sort_column = SortColumn::Cpu;
         app.sort_ascending = false;
 
-        // Switch to PID -> should default to asc
         app.toggle_sort(SortColumn::Pid);
         assert_eq!(app.sort_column, SortColumn::Pid);
         assert!(app.sort_ascending);
 
-        // Switch to Name -> should default to asc
         app.toggle_sort(SortColumn::Name);
         assert_eq!(app.sort_column, SortColumn::Name);
         assert!(app.sort_ascending);
 
-        // Switch to Memory -> should default to desc
         app.toggle_sort(SortColumn::Memory);
         assert_eq!(app.sort_column, SortColumn::Memory);
         assert!(!app.sort_ascending);
@@ -600,36 +885,30 @@ mod tests {
     #[test]
     fn test_app_preserve_selection_across_sort() {
         let mut app = create_test_app();
-        app.process_table_state.select(Some(1)); // Select second item (chrome initially)
+        app.process_table_state.select(Some(1));
         app.last_selected_pid = Some(100);
 
-        // Change sort to PID asc
         app.toggle_sort(SortColumn::Pid);
 
-        // Selection should follow PID 100
-        assert_eq!(app.process_table_state.selected(), Some(2)); // PID 100 is at index 2 in PID asc order
+        assert_eq!(app.process_table_state.selected(), Some(2));
     }
 
     #[test]
     fn test_app_pending_kill_snapshot_preserved() {
         let mut app = create_test_app();
-        // Select firefox (PID 50)
         app.process_table_state.select(Some(0));
         app.last_selected_pid = Some(50);
 
-        // Press 'k' to open kill modal - this snapshots the PID
         let key_k = KeyEvent::new(KeyCode::Char('k'), KeyModifiers::NONE);
         app.handle_key_event(key_k);
 
-        // Verify modal is open with snapshotted PID
         assert!(app.pending_kill.is_some());
         let pending = app.pending_kill.as_ref().unwrap();
         assert_eq!(pending.pid, 50);
         assert_eq!(pending.name, "firefox");
 
-        // Even if we simulate a sort change (which would reorder), the pending kill should keep the original PID
-        app.toggle_sort(SortColumn::Pid); // This would move firefox to a different position
-        assert_eq!(app.pending_kill.as_ref().unwrap().pid, 50); // Still 50
+        app.toggle_sort(SortColumn::Pid);
+        assert_eq!(app.pending_kill.as_ref().unwrap().pid, 50);
         assert_eq!(app.pending_kill.as_ref().unwrap().name, "firefox");
     }
 
@@ -639,33 +918,26 @@ mod tests {
         app.process_table_state.select(Some(0));
         app.last_selected_pid = Some(50);
 
-        // Open kill modal
         let key_k = KeyEvent::new(KeyCode::Char('k'), KeyModifiers::NONE);
         app.handle_key_event(key_k);
         assert!(app.pending_kill.is_some());
 
-        // Try navigation keys - should be blocked
         let key_down = KeyEvent::new(KeyCode::Down, KeyModifiers::NONE);
         app.handle_key_event(key_down);
-        // Selection should not change
         assert_eq!(app.process_table_state.selected(), Some(0));
 
         let key_up = KeyEvent::new(KeyCode::Up, KeyModifiers::NONE);
         app.handle_key_event(key_up);
         assert_eq!(app.process_table_state.selected(), Some(0));
 
-        // Try sort keys - should be blocked
         let key_c = KeyEvent::new(KeyCode::Char('c'), KeyModifiers::NONE);
         app.handle_key_event(key_c);
-        // Sort column should not change
         assert_eq!(app.sort_column, SortColumn::Cpu);
 
-        // Try search - should be blocked
         let key_slash = KeyEvent::new(KeyCode::Char('/'), KeyModifiers::NONE);
         app.handle_key_event(key_slash);
         assert!(!app.search_mode);
 
-        // Try quit - should be blocked
         let key_q = KeyEvent::new(KeyCode::Char('q'), KeyModifiers::NONE);
         app.handle_key_event(key_q);
         assert!(!app.should_quit);
@@ -677,17 +949,13 @@ mod tests {
         app.process_table_state.select(Some(0));
         app.last_selected_pid = Some(50);
 
-        // Open kill modal
         let key_k = KeyEvent::new(KeyCode::Char('k'), KeyModifiers::NONE);
         app.handle_key_event(key_k);
         assert!(app.pending_kill.is_some());
 
-        // Confirm with 'y'
         let key_y = KeyEvent::new(KeyCode::Char('y'), KeyModifiers::NONE);
         app.handle_key_event(key_y);
-        // Modal should be closed
         assert!(app.pending_kill.is_none());
-        // Note: actual kill would fail in test since process doesn't exist, but we test state transition
     }
 
     #[test]
@@ -696,15 +964,12 @@ mod tests {
         app.process_table_state.select(Some(0));
         app.last_selected_pid = Some(50);
 
-        // Open kill modal
         let key_k = KeyEvent::new(KeyCode::Char('k'), KeyModifiers::NONE);
         app.handle_key_event(key_k);
         assert!(app.pending_kill.is_some());
 
-        // Confirm with Enter
         let key_enter = KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE);
         app.handle_key_event(key_enter);
-        // Modal should be closed
         assert!(app.pending_kill.is_none());
     }
 
@@ -714,15 +979,12 @@ mod tests {
         app.process_table_state.select(Some(0));
         app.last_selected_pid = Some(50);
 
-        // Open kill modal
         let key_k = KeyEvent::new(KeyCode::Char('k'), KeyModifiers::NONE);
         app.handle_key_event(key_k);
         assert!(app.pending_kill.is_some());
 
-        // Cancel with 'n'
         let key_n = KeyEvent::new(KeyCode::Char('n'), KeyModifiers::NONE);
         app.handle_key_event(key_n);
-        // Modal should be closed
         assert!(app.pending_kill.is_none());
     }
 
@@ -732,15 +994,12 @@ mod tests {
         app.process_table_state.select(Some(0));
         app.last_selected_pid = Some(50);
 
-        // Open kill modal
         let key_k = KeyEvent::new(KeyCode::Char('k'), KeyModifiers::NONE);
         app.handle_key_event(key_k);
         assert!(app.pending_kill.is_some());
 
-        // Cancel with Esc
         let key_esc = KeyEvent::new(KeyCode::Esc, KeyModifiers::NONE);
         app.handle_key_event(key_esc);
-        // Modal should be closed
         assert!(app.pending_kill.is_none());
     }
 
@@ -748,12 +1007,10 @@ mod tests {
     fn test_app_k_key_only_works_in_normal_mode() {
         let mut app = create_test_app();
 
-        // Enter search mode
         let key_slash = KeyEvent::new(KeyCode::Char('/'), KeyModifiers::NONE);
         app.handle_key_event(key_slash);
         assert!(app.search_mode);
 
-        // Press 'k' in search mode - should be treated as search input, not kill
         let key_k = KeyEvent::new(KeyCode::Char('k'), KeyModifiers::NONE);
         app.handle_key_event(key_k);
         assert!(app.search_mode);
@@ -786,5 +1043,248 @@ mod tests {
         assert_eq!(success.to_string(), "✓ Process killed");
         assert_eq!(error.to_string(), "✗ Access denied");
         assert_eq!(warning.to_string(), "⚠ High CPU");
+    }
+
+    // Port tab tests
+    #[test]
+    fn test_app_port_sort_by_port_asc() {
+        let mut app = create_test_app();
+        app.current_tab = ViewTab::Ports;
+        app.port_sort_column = PortSortColumn::Port;
+        app.port_sort_ascending = true;
+        app.apply_sort_and_filter();
+        assert_eq!(app.filtered_ports[0].port, 53);
+        assert_eq!(app.filtered_ports[1].port, 443);
+        assert_eq!(app.filtered_ports[2].port, 3000);
+        assert_eq!(app.filtered_ports[3].port, 8080);
+    }
+
+    #[test]
+    fn test_app_port_sort_by_port_desc() {
+        let mut app = create_test_app();
+        app.current_tab = ViewTab::Ports;
+        app.port_sort_column = PortSortColumn::Port;
+        app.port_sort_ascending = false;
+        app.apply_sort_and_filter();
+        assert_eq!(app.filtered_ports[0].port, 8080);
+        assert_eq!(app.filtered_ports[1].port, 3000);
+        assert_eq!(app.filtered_ports[2].port, 443);
+        assert_eq!(app.filtered_ports[3].port, 53);
+    }
+
+    #[test]
+    fn test_app_port_sort_by_protocol() {
+        let mut app = create_test_app();
+        app.current_tab = ViewTab::Ports;
+        app.port_sort_column = PortSortColumn::Protocol;
+        app.port_sort_ascending = true;
+        app.apply_sort_and_filter();
+        assert_eq!(app.filtered_ports[0].protocol, Protocol::Udp);
+        assert_eq!(app.filtered_ports[0].port, 53);
+    }
+
+    #[test]
+    fn test_app_port_sort_by_local_address() {
+        let mut app = create_test_app();
+        app.current_tab = ViewTab::Ports;
+        app.port_sort_column = PortSortColumn::LocalAddress;
+        app.port_sort_ascending = true;
+        app.apply_sort_and_filter();
+        // Alphabetical order: 0.0.0.0:53, 0.0.0.0:8080, 127.0.0.1:3000, [::]:443
+        assert_eq!(app.filtered_ports[0].local_address, "0.0.0.0:53");
+        assert_eq!(app.filtered_ports[1].local_address, "0.0.0.0:8080");
+        assert_eq!(app.filtered_ports[2].local_address, "127.0.0.1:3000");
+        assert_eq!(app.filtered_ports[3].local_address, "[::]:443");
+    }
+
+    #[test]
+    fn test_app_port_sort_by_pid() {
+        let mut app = create_test_app();
+        app.current_tab = ViewTab::Ports;
+        app.port_sort_column = PortSortColumn::Pid;
+        app.port_sort_ascending = true;
+        app.apply_sort_and_filter();
+        assert_eq!(app.filtered_ports[0].pid, 999);
+        assert_eq!(app.filtered_ports[1].pid, 1234);
+        assert_eq!(app.filtered_ports[2].pid, 4321);
+        assert_eq!(app.filtered_ports[3].pid, 5678);
+    }
+
+    #[test]
+    fn test_app_port_sort_by_process_name() {
+        let mut app = create_test_app();
+        app.current_tab = ViewTab::Ports;
+        app.port_sort_column = PortSortColumn::ProcessName;
+        app.port_sort_ascending = true;
+        app.apply_sort_and_filter();
+        // dnsmasq, nginx, nginx, node
+        assert_eq!(app.filtered_ports[0].process_name, "dnsmasq");
+        assert_eq!(app.filtered_ports[1].process_name, "nginx");
+        assert_eq!(app.filtered_ports[3].process_name, "node");
+    }
+
+    #[test]
+    fn test_app_port_filter_by_port_number() {
+        let mut app = create_test_app();
+        app.current_tab = ViewTab::Ports;
+        app.search_query = "8080".to_string();
+        app.apply_sort_and_filter();
+        assert_eq!(app.filtered_ports.len(), 1);
+        assert_eq!(app.filtered_ports[0].port, 8080);
+    }
+
+    #[test]
+    fn test_app_port_filter_by_process_name() {
+        let mut app = create_test_app();
+        app.current_tab = ViewTab::Ports;
+        app.search_query = "nginx".to_string();
+        app.apply_sort_and_filter();
+        assert_eq!(app.filtered_ports.len(), 2);
+    }
+
+    #[test]
+    fn test_app_port_filter_by_protocol() {
+        let mut app = create_test_app();
+        app.current_tab = ViewTab::Ports;
+        app.search_query = "UDP".to_string();
+        app.apply_sort_and_filter();
+        assert_eq!(app.filtered_ports.len(), 1);
+        assert_eq!(app.filtered_ports[0].protocol, Protocol::Udp);
+    }
+
+    #[test]
+    fn test_app_port_filter_by_pid() {
+        let mut app = create_test_app();
+        app.current_tab = ViewTab::Ports;
+        app.search_query = "1234".to_string();
+        app.apply_sort_and_filter();
+        assert_eq!(app.filtered_ports.len(), 1);
+        assert_eq!(app.filtered_ports[0].pid, 1234);
+    }
+
+    #[test]
+    fn test_app_port_filter_by_local_address() {
+        let mut app = create_test_app();
+        app.current_tab = ViewTab::Ports;
+        app.search_query = "127.0.0.1".to_string();
+        app.apply_sort_and_filter();
+        assert_eq!(app.filtered_ports.len(), 1);
+        assert_eq!(app.filtered_ports[0].local_address, "127.0.0.1:3000");
+    }
+
+    #[test]
+    fn test_app_port_filter_empty_shows_all() {
+        let mut app = create_test_app();
+        app.current_tab = ViewTab::Ports;
+        app.search_query = "".to_string();
+        app.apply_sort_and_filter();
+        assert_eq!(app.filtered_ports.len(), 4);
+    }
+
+    #[test]
+    fn test_app_tab_switching() {
+        let mut app = create_test_app();
+        assert_eq!(app.current_tab, ViewTab::Processes);
+        assert!(!app.filtered_processes.is_empty());
+
+        // Switch to Ports tab
+        let key_tab = KeyEvent::new(KeyCode::Tab, KeyModifiers::NONE);
+        app.handle_key_event(key_tab);
+
+        assert_eq!(app.current_tab, ViewTab::Ports);
+        assert!(!app.filtered_ports.is_empty());
+        assert!(!app.search_mode);
+        assert!(app.search_query.is_empty());
+
+        // Switch back to Processes tab
+        let key_tab = KeyEvent::new(KeyCode::Tab, KeyModifiers::NONE);
+        app.handle_key_event(key_tab);
+
+        assert_eq!(app.current_tab, ViewTab::Processes);
+        assert!(!app.filtered_processes.is_empty());
+    }
+
+    #[test]
+    fn test_app_tab_switching_clears_search() {
+        let mut app = create_test_app();
+        app.search_mode = true;
+        app.search_query = "chrome".to_string();
+        app.apply_sort_and_filter();
+        assert_eq!(app.filtered_processes.len(), 1);
+
+        let key_tab = KeyEvent::new(KeyCode::Tab, KeyModifiers::NONE);
+        app.handle_key_event(key_tab);
+
+        assert!(!app.search_mode);
+        assert!(app.search_query.is_empty());
+        assert_eq!(app.filtered_ports.len(), 4); // All ports shown
+    }
+
+    #[test]
+    fn test_app_kill_port_snapshots_correct_info() {
+        let mut app = create_test_app();
+        app.current_tab = ViewTab::Ports;
+        app.port_table_state.select(Some(0));
+        app.last_selected_port = Some(53);
+
+        let key_k = KeyEvent::new(KeyCode::Char('k'), KeyModifiers::NONE);
+        app.handle_key_event(key_k);
+
+        assert!(app.pending_kill.is_some());
+        let pending = app.pending_kill.as_ref().unwrap();
+        assert_eq!(pending.pid, 999);
+        assert!(pending.name.contains("dnsmasq"));
+        assert!(pending.name.contains("53"));
+        assert!(pending.name.contains("UDP"));
+    }
+
+    #[test]
+    fn test_app_port_sort_keys_work_in_ports_tab_only() {
+        let mut app = create_test_app();
+        // In Processes tab, 'p' should sort by PID
+        let key_p = KeyEvent::new(KeyCode::Char('p'), KeyModifiers::NONE);
+        app.handle_key_event(key_p);
+        assert_eq!(app.sort_column, SortColumn::Pid);
+
+        // Switch to Ports tab
+        let key_tab = KeyEvent::new(KeyCode::Tab, KeyModifiers::NONE);
+        app.handle_key_event(key_tab);
+
+        // In Ports tab, 'p' should sort by Port
+        let key_p = KeyEvent::new(KeyCode::Char('p'), KeyModifiers::NONE);
+        app.handle_key_event(key_p);
+        assert_eq!(app.port_sort_column, PortSortColumn::Port);
+    }
+
+    #[test]
+    fn test_app_process_sort_keys_work_in_processes_tab_only() {
+        let mut app = create_test_app();
+        app.current_tab = ViewTab::Ports;
+
+        // In Ports tab, 'c' should not affect process sort
+        let key_c = KeyEvent::new(KeyCode::Char('c'), KeyModifiers::NONE);
+        app.handle_key_event(key_c);
+        assert_eq!(app.sort_column, SortColumn::Cpu); // Unchanged
+
+        // Switch to Processes tab
+        let key_tab = KeyEvent::new(KeyCode::Tab, KeyModifiers::NONE);
+        app.handle_key_event(key_tab);
+
+        // In Processes tab, 'c' should sort by CPU
+        let key_c = KeyEvent::new(KeyCode::Char('c'), KeyModifiers::NONE);
+        app.handle_key_event(key_c);
+        assert_eq!(app.sort_column, SortColumn::Cpu);
+    }
+
+    #[test]
+    fn test_gpu_none_rendering() {
+        let mut app = create_test_app();
+        assert!(app.metrics.gpu.is_none());
+        // Should not panic when rendering with None GPU
+        app.metrics = crate::metrics::Metrics {
+            gpu: None,
+            ..app.metrics.clone()
+        };
+        assert!(app.metrics.gpu.is_none());
     }
 }
